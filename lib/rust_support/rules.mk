@@ -25,6 +25,7 @@ LOCAL_DIR := $(GET_LOCAL_DIR)
 
 MODULE := $(LOCAL_DIR)
 
+MODULE_RUST_EDITION := 2021
 MODULE_CRATE_NAME := rust_support
 
 MODULE_SRCS := \
@@ -98,6 +99,7 @@ MODULE_BINDGEN_ALLOW_FUNCTIONS := \
 	thread_join \
 	thread_resume \
 	thread_sleep_ns \
+	thread_yield \
 	unmask_interrupt \
 	vaddr_to_paddr \
 	vmm_alloc \

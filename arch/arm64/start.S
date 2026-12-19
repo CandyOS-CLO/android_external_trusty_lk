@@ -127,6 +127,8 @@ _start:
      * (The rest will be mapped in arm64_early_mmu_init)
      */
     adrl    index, _end
+#elif ARM64_BOOT_PROTOCOL_STATIC
+    ldr     index, =(MEMBASE + MEMSIZE)
 #else
     #error Unknown ARM64_BOOT_PROTOCOL
 #endif
@@ -177,8 +179,12 @@ _start:
 
     /* Invalidate TLB */
     tlbi    vmalle1is
-    isb
+#ifdef ERRATA_WORKAROUND_CVE_2025_10263
+    dsb     ish
+    tlbi    vmalle1is
+#endif
     dsb     sy
+    isb
 
     /* Initialize Memory Attribute Indirection Register */
     ldr     tmp, =MMU_MAIR_VAL
@@ -359,6 +365,10 @@ _start:
 
     /* Invalidate TLB and sync (needed for at least WXN) */
     tlbi    vmalle1
+#ifdef ERRATA_WORKAROUND_CVE_2025_10263
+    dsb ish
+    tlbi    vmalle1
+#endif
     dsb     sy
     isb
 

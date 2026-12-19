@@ -21,30 +21,40 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
-use crate::msg::driver::hal::{MsgHal, VsockMemAllocator};
+use crate::msg::driver::hal::MsgHal;
 use crate::msg::driver::requests::{VirtioMsgReq, VirtioMsgResp};
 use crate::msg::driver::transport::FFAMsgTransport;
 use crate::msg::VIRTIO_MSG_FFA_UUID;
+#[cfg(feature = "virtio_msg_min_spec_version_alp0")]
+use crate::sys::VIRTIO_MSG_FFA_RESULT_OK;
 use crate::sys::{
     bus_ffa_version_resp as BusFFAVersionResp, get_device_info_resp as GetDeviceInfoResp,
 };
 #[cfg(feature = "virtio_msg_min_spec_version_dev2")]
 use crate::sys::{VIRTIO_MSG_FFA_BUS_VERSION_1_0, VIRTIO_MSG_REVISION_1};
-use crate::vsock::{vsock_init, TransportKind};
+use crate::vsock::{MutexFactory, TransportKind, VsockDevice, VsockRxEvent};
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use arm_ffa::{
-    msg_send_direct_req2, partition_info_get_count, partition_info_get_desc, FFAInitState,
+    is_receiving_notifications_supported, msg_send_direct_req2, partition_info_get_count,
+    partition_info_get_desc, subscribe_notification, unsubscribe_notification, BitNumber,
+    FFAInitState,
 };
 use core::ffi::c_uint;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, Ordering};
 use lazy_static::lazy_static;
-use log::{debug, error, info, warn};
+use log::{debug, error, info, trace, warn};
+use region_alloc::RegionAllocator;
 use rust_support::init::lk_init_level;
 use rust_support::mmu::{ArchMmuFlags, PAGE_SIZE};
+use rust_support::status_t;
 use rust_support::sync::Mutex;
+use rust_support::thread;
+use rust_support::thread::Priority;
 use rust_support::{Error as LkError, LK_INIT_HOOK};
-use virtio_drivers_and_devices::device::socket::VirtIOSocket;
+use virtio_drivers_and_devices::device::socket::{VirtIOSocket, VsockConnectionManager};
 use virtio_drivers_and_devices::transport::DeviceType;
 use virtio_drivers_and_devices::{BufferDirection, PhysAddr};
 
@@ -53,6 +63,14 @@ mod requests;
 mod transport;
 
 type Result<T> = core::result::Result<T, LkError>;
+type DeviceId = u16;
+
+#[cfg(feature = "virtio_msg_min_spec_version_alp0")]
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+enum EventDelivery {
+    Polling,
+    Notifications(usize),
+}
 
 // RECEIVER_ID is an FFA ID so it's only 16 bits, but we use the upper 16 bits as a sentinel to
 // ensure it's been validated.
@@ -60,6 +78,11 @@ static RECEIVER_ID: AtomicU32 = AtomicU32::new(u32::MAX);
 
 lazy_static! {
     static ref NEXT_MSG_TOKEN: Mutex<u16> = Mutex::new(1);
+}
+
+lazy_static! {
+    static ref RX_LOOP_EVENTS: Mutex<BTreeMap<DeviceId, Arc<VsockRxEvent>>> =
+        Mutex::new(BTreeMap::new());
 }
 
 fn get_receiver_id() -> u16 {
@@ -94,21 +117,19 @@ const VIRTIO_MSG_SHARED_MEMORY_SIZE: usize = {
     num_pages * page_size
 };
 
-#[derive(Debug)]
 struct SharedHeap {
     paddr: PhysAddr,
     vaddr: usize,
-    shared: bool,
-    allocator: VsockMemAllocator,
+    allocator: Option<RegionAllocator>,
 }
 
 impl SharedHeap {
     const fn new() -> Self {
-        Self { paddr: 0, vaddr: 0, shared: false, allocator: VsockMemAllocator::new() }
+        Self { paddr: 0, vaddr: 0, allocator: None }
     }
 
     fn init(&mut self, heap_size: usize, area_id: u16) -> Result<()> {
-        if self.shared {
+        if self.allocator.is_some() {
             return Err(LkError::ERR_ALREADY_STARTED);
         }
         let num_pages = heap_size / PAGE_SIZE as usize;
@@ -136,11 +157,11 @@ impl SharedHeap {
             VirtioMsgReq::new_bus_area_share(area_id, ffa_handle.get(), num_pages, arch_mmu_flags);
         send_virtio_msg_request(req)?;
 
-        self.allocator.init(num_pages)?;
+        let allocator = RegionAllocator::try_new(paddr..paddr + heap_size)?;
 
         self.paddr = paddr;
         self.vaddr = vaddr;
-        self.shared = true;
+        self.allocator = Some(allocator);
         Ok(())
     }
 }
@@ -214,7 +235,7 @@ fn negotiate_version() -> Result<BusFFAVersionResp> {
 }
 
 // Enumerate devices and return a Vec with the IDs of the devices available.
-fn enumerate_devices() -> Result<Vec<u16>> {
+fn enumerate_devices() -> Result<Vec<DeviceId>> {
     let mut device_ids = Vec::new();
     debug!("enumerating virtio-msg devices");
     // virtio-msg spec 4.4.7.1: The offset and number of device numbers requested MUST be
@@ -270,6 +291,80 @@ fn enumerate_devices() -> Result<Vec<u16>> {
     Ok(device_ids)
 }
 
+#[cfg(feature = "virtio_msg_min_spec_version_alp0")]
+fn configure_ffa_bus() -> Result<EventDelivery> {
+    // Try using notification-assisted polling if the VM can use the FFA notification ABIs.
+    // Otherwise just configure it to use regular polling.
+    let mut method = if is_receiving_notifications_supported() {
+        let notification_bit = subscribe_notification(get_receiver_id(), ffa_notification_callback);
+
+        // If the driver fails to subscribe to notifications fall back to polling
+        match notification_bit {
+            Ok(bit) => EventDelivery::Notifications(bit),
+            Err(_) => EventDelivery::Polling,
+        }
+    } else {
+        EventDelivery::Polling
+    };
+
+    // Try configuring the device bus. This bails out only if sending the FFA direct message fails
+    // unexpectedly or the FFA_BUS_EVENT_CONFIGURE response is malformed. If the device bus does not
+    // accept notification-assisted polling the driver tries again with regular polling
+    let req = VirtioMsgReq::new_bus_event_configure(method);
+    let mut resp = send_virtio_msg_request(req)?.read_bus_event_configure()?;
+
+    // If device bus configuration failed fall back to regular polling
+    if u32::from(resp.result) != VIRTIO_MSG_FFA_RESULT_OK {
+        if let EventDelivery::Notifications(bit) = method {
+            // First unsubscribe the driver from notifications
+            unsubscribe_notification(get_receiver_id(), bit).unwrap();
+
+            // Then try configuring the device bus again
+            method = EventDelivery::Polling;
+            let req = VirtioMsgReq::new_bus_event_configure(method);
+            resp = send_virtio_msg_request(req)?.read_bus_event_configure()?;
+        }
+    }
+
+    if u32::from(resp.result) != VIRTIO_MSG_FFA_RESULT_OK {
+        return Err(LkError::ERR_NOT_CONFIGURED);
+    }
+    Ok(method)
+}
+
+extern "C" fn ffa_notification_callback(_notification_bit: BitNumber) -> status_t {
+    trace!("received FFA notification for virtio-msg driver");
+    loop {
+        // Sends a VIRTIO_MSG_EVENT_POLL request to check event messages
+        let req = VirtioMsgReq::new_bus_event_poll();
+        let resp = send_virtio_msg_request(req)
+            .expect("received malformed VIRTIO_MSG_EVENT_POLL response");
+
+        const RX_QUEUE_IDX: u32 = 0;
+        if let Ok((dev_id, virtio_evt)) = resp.read_bus_event_poll() {
+            trace!("received VIRTIO_MSG_USED_EVENT for device ID {dev_id:?}");
+            match virtio_evt.index {
+                RX_QUEUE_IDX => {
+                    match RX_LOOP_EVENTS.lock().get(&dev_id) {
+                        Some(rx_loop_event) => {
+                            trace!("signaling vsock rx loop for device ID {dev_id:?}");
+                            rx_loop_event.signal(VsockRxEvent::QUEUE_EVENT);
+                        }
+                        None => {
+                            info!("ignoring VIRTIO_MSG_USED_EVENT for non-existent device ID {dev_id:?}");
+                        }
+                    }
+                }
+                other_queues => {
+                    info!("ignoring VIRTIO_MSG_USED_EVENT for virtqueue {other_queues:?}");
+                }
+            }
+        } else {
+            return 0;
+        };
+    }
+}
+
 fn get_device_info(dev_id: u16) -> Result<GetDeviceInfoResp> {
     let req = VirtioMsgReq::new_get_device_info(dev_id);
     let resp = send_virtio_msg_request(req)?;
@@ -318,9 +413,16 @@ fn driver_init() -> Result<()> {
     if device_ids.is_empty() {
         warn!("no virtio-msg devices found");
     }
-    // TODO: Add FFA_BUS_MSG_EVENT_CONFIGURE request/response structs to bindgen'ed headers and
-    // configure the event delivery mechanism as described in ARM's virtio-msg-ffa spec section 2.4.
-    // All device/driver implementations currently behave as if polling was configured.
+    // Configure the event delivery mechanism as described in ARM's virtio-msg-ffa spec section 2.5.
+    // FFA_BUS_MSG_EVENT_CONFIGURE request/response structs were not bindgen'ed headers for DEV2
+    // spec so this is only supported for ALP0 and newer.
+    #[cfg(feature = "virtio_msg_min_spec_version_alp0")]
+    let use_polling = match configure_ffa_bus()? {
+        EventDelivery::Notifications(_) => false,
+        EventDelivery::Polling => true,
+    };
+    #[cfg(feature = "virtio_msg_min_spec_version_dev2")]
+    let use_polling = true;
 
     // Go through all the devices on the virtio-msg bus and initialize the vsock devices
     for dev_id in device_ids {
@@ -338,15 +440,44 @@ fn driver_init() -> Result<()> {
         // create a FFAMsgTransport for each vsock device
         let transport = FFAMsgTransport::new(dev_id);
         // Use page sized buffers for the rx virtqueue
-        let driver: VirtIOSocket<MsgHal, FFAMsgTransport, { PAGE_SIZE as usize }> =
+        let driver: VirtIOSocket<MsgHal, FFAMsgTransport, MutexFactory, { PAGE_SIZE as usize }> =
             VirtIOSocket::new(transport).map_err(|e| {
                 error!("could not create VirtIOSocket {e:?}");
                 LkError::ERR_GENERIC
             })?;
-        vsock_init(driver, TransportKind::DriverFFAMsg(ffa_id), None).map_err(|e| {
-            error!("vsock_init failed {e:?}");
-            LkError::ERR_GENERIC
-        })?;
+        let transport_kind = TransportKind::DriverFFAMsg(ffa_id);
+        let manager = VsockConnectionManager::new_with_capacity(driver, 4096);
+        let device_for_rx = Arc::new(VsockDevice::new(manager, transport_kind));
+        let device_for_tx = device_for_rx.clone();
+        if !use_polling {
+            let rx_loop_event = device_for_rx.get_vsock_rx_event();
+            RX_LOOP_EVENTS.lock().insert(dev_id, rx_loop_event);
+        }
+
+        // In some builds, stack overflows can occur on both threads when using 4k stacks
+        let stack_size = 8192usize;
+        thread::Builder::new()
+            .name(c"virtio_vsock_rx")
+            .priority(Priority::HIGH)
+            .stack_size(stack_size)
+            .spawn(move || {
+                let ret =
+                    crate::vsock::vsock_rx_loop(device_for_rx, transport_kind, None, use_polling);
+                error!("vsock_rx_loop returned {ret:?}");
+                ret.err().unwrap_or(LkError::NO_ERROR.into()).into_c()
+            })
+            .expect("Failed to spawn thread for virtio_vsock_rx loop");
+
+        thread::Builder::new()
+            .name(c"virtio_vsock_tx")
+            .priority(Priority::HIGH)
+            .stack_size(stack_size)
+            .spawn(move || {
+                let ret = crate::vsock::vsock_tx_loop(device_for_tx, transport_kind, None, None);
+                error!("vsock_tx_loop returned {ret:?}");
+                ret.err().unwrap_or(LkError::NO_ERROR.into()).into_c()
+            })
+            .expect("Failed to spawn thread for virtio_vsock_tx loop");
     }
 
     Ok(())

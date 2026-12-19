@@ -31,11 +31,13 @@ use crate::msg::BusAddress;
 use crate::msg::MAX_NUM_SHM;
 use crate::msg::VIRTIO_MSG_FFA_UUID;
 use crate::sys::VIRTIO_CONFIG_S_DRIVER_OK;
+use crate::vsock::MutexFactory;
 use crate::vsock::TransportKind;
 use crate::vsock::VsockDevice;
 use crate::vsock::VsockRxEvent;
 use crate::FFAClientId;
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::ffi::CString;
 use alloc::string::ToString;
 use alloc::sync::Arc;
@@ -44,6 +46,7 @@ use alloc::vec::Vec;
 use arm_ffa::register_direct_req2_handler;
 use core::ffi::c_uint;
 use core::sync::atomic::AtomicBool;
+use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering;
 use extmem::ext_mem_obj_id_t;
 use extmem::ExtMemObj;
@@ -107,6 +110,11 @@ struct VirtQueue {
 }
 
 #[derive(Debug)]
+struct VirtioUsedEvent {
+    pub vqueue_idx: u16,
+}
+
+#[derive(Debug)]
 struct DeviceState {
     status: u32,
     // These are only boxed to avoid large temporaries on the stack
@@ -115,6 +123,7 @@ struct DeviceState {
 
     vqueues: [Option<VirtQueue>; 3],
     threads_started: bool,
+    virtio_event_queue: VecDeque<VirtioUsedEvent>,
 }
 
 impl DeviceState {
@@ -134,6 +143,11 @@ impl DeviceState {
             share_requests.push(None);
         }
         let share_requests = share_requests.into_boxed_slice().try_into().unwrap();
+        // We only emulate a single vsock device so allocate an entry for each descriptor in the
+        // three virtqueues to avoid having to allocate while holding the spinlock protecting this
+        // DeviceState instance.
+        let virtio_event_queue =
+            VecDeque::with_capacity((VSOCK_QUEUE_SIZE * 3).try_into().unwrap());
 
         Self {
             status: 0,
@@ -141,6 +155,7 @@ impl DeviceState {
             share_requests,
             vqueues: [None, None, None],
             threads_started: false,
+            virtio_event_queue,
         }
     }
 
@@ -184,6 +199,10 @@ pub struct VirtioMsgDevice {
     // Store `rx_loop` event separately so we can access it safely from an interrupt
     // handler (interrupts disabled) which is not possible with a `Mutex`.
     rx_loop_evt: IRQSpinLock<Option<Arc<VsockRxEvent>>>,
+
+    // The virtio-msg bus constrains the notification bit number to a u16 so we only use the lower
+    // 16 bits and treat the upper 16 as a sentinel for the uninitialized case.
+    ffa_notification_bit: AtomicU32,
 }
 
 impl VirtioMsgDevice {
@@ -203,6 +222,9 @@ impl VirtioMsgDevice {
             peer_dying: AtomicBool::new(false),
             vsock_evts: Mutex::new(None),
             rx_loop_evt: IRQSpinLock::new_irq(None),
+            // The virtio-msg bus sends the notification bit as a u16 so we use the upper 16 bits as
+            // a sentinel
+            ffa_notification_bit: AtomicU32::new(u32::MAX),
         }
     }
 
@@ -301,9 +323,14 @@ lazy_static! {
 
 fn start_per_device_threads(device: &'static VirtioMsgDevice, client_id: FFAClientId) {
     let transport = FFAMsgTransport::new(device, client_id);
-    let virtio_socket_device = VirtIOSocketDevice::<TrustyDeviceHal, _>::new(transport).unwrap();
-    let manager = VsockDeviceConnectionManager::new_with_capacity(virtio_socket_device, 4096);
-    let vsock_device = VsockDevice::new(manager);
+    let virtio_socket_device =
+        VirtIOSocketDevice::<TrustyDeviceHal, _, MutexFactory>::new(transport).unwrap();
+    let manager = VsockDeviceConnectionManager::<_, _, MutexFactory>::new_with_capacity(
+        virtio_socket_device,
+        4096,
+    );
+    let transport_kind = TransportKind::DeviceFFAMsg(client_id);
+    let vsock_device = VsockDevice::new(manager, transport_kind);
 
     // Create a unique name based off the VM ID for the event_source
     let evt_name = "vsock-tx-loop-".to_string() + &client_id.to_string();
@@ -343,8 +370,9 @@ fn start_per_device_threads(device: &'static VirtioMsgDevice, client_id: FFAClie
         .spawn(move || {
             let ret = crate::vsock::vsock_rx_loop(
                 device_for_rx,
-                TransportKind::DeviceFFAMsg(client_id),
+                transport_kind,
                 Some(vm_ref_for_rx),
+                false, /* use_polling */
             );
             debug!("vsock_rx_loop returned {ret:?}");
             ret.err().unwrap_or(LkError::NO_ERROR.into()).into_c()
@@ -357,7 +385,7 @@ fn start_per_device_threads(device: &'static VirtioMsgDevice, client_id: FFAClie
         .spawn(move || {
             let ret = crate::vsock::vsock_tx_loop(
                 device_for_tx,
-                TransportKind::DeviceFFAMsg(client_id),
+                transport_kind,
                 Some(evt_client),
                 Some(vm_ref_for_tx),
             );

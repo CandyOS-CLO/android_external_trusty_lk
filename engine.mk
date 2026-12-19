@@ -107,6 +107,12 @@ GLOBAL_SHARED_RUSTFLAGS += -C panic=abort -Z link-native-libraries=no
 GLOBAL_SHARED_RUSTFLAGS += -Z panic_abort_tests
 GLOBAL_SHARED_RUSTFLAGS += --deny warnings
 
+# Explicitly enable debug asserts based on debug level.
+# This matches how C does it in lib/libc/include_common/assert.h.
+ifeq ($(shell expr $(DEBUG) \> 1),1)
+GLOBAL_SHARED_RUSTFLAGS += -C debug-assertions
+endif
+
 # Architecture specific compile flags
 ARCH_COMPILEFLAGS :=
 ARCH_CFLAGS :=
@@ -209,6 +215,15 @@ LOG_LEVEL_KERNEL_RUST ?= $(LOG_LEVEL_KERNEL)
 # when LOG_LEVEL_USER = 2 TLOG_LVL_DEFAULT = 4 (info)
 # when LOG_LEVEL_USER = 3 TLOG_LVL_DEFAULT = 5 (debug)
 LOG_LEVEL_USER ?= $(DEBUG)
+
+# LOG_LEVEL_USER_RUST controls the maximum log level for Rust User TAs
+# when LOG_LEVEL_USER_RUST = 0, Rust max log level is LevelFilter::Off
+# when LOG_LEVEL_USER_RUST = 1, Rust max log level is LevelFilter::Error
+# when LOG_LEVEL_USER_RUST = 2, Rust max log level is LogLevel::Warning
+# when LOG_LEVEL_USER_RUST = 3, Rust max log level is LogLevel::Info
+# when LOG_LEVEL_USER_RUST = 4, Rust max log level is LogLevel::Debug
+# when LOG_LEVEL_USER_RUST = 5, Rust max log level is LogLevel::Trace
+LOG_LEVEL_USER_RUST ?= $(LOG_LEVEL_USER)
 
 # use linker garbage collection, if requested
 ifeq ($(WITH_LINKER_GC),1)

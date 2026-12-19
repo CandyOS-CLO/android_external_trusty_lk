@@ -33,6 +33,15 @@ MODULE_SRCS += \
 MODULE_DEPS += \
 	trusty/kernel/lib/trusty \
 
+ifeq (true,$(call TOBOOL,$(ERRATA_ARM64_WORKAROUND_TWICE_CMO)))
+MODULE_DEFINES += ERRATA_ARM64_WORKAROUND_TWICE_CMO
+endif
+
+# This errata looks to affect all ARM SMP SoCs to date.
+ifeq (false,$(call TOBOOL,$(DISABLE_ERRATA_WORKAROUND_CVE_2025_10263)))
+MODULE_DEFINES += ERRATA_WORKAROUND_CVE_2025_10263
+endif
+
 GLOBAL_DEFINES += \
 	ARCH_DEFAULT_STACK_SIZE=4096
 
@@ -74,9 +83,19 @@ ARCH_OPTFLAGS := -O2
 
 # Set ARM64_BOOT_PROTOCOL to X0_MEMSIZE for platforms that pass the memory
 # size in x0 or to X0_DTB for platforms that pass a device tree in x0.
+# Some platforms like generic-arm64 set MEMSIZE to 1 by default.
+# If MEMSIZE is set to anything other than empty or 0 or 1, set to STATIC instead.
+ifeq (,$(filter-out 0 1,$(MEMSIZE)))
 ARM64_BOOT_PROTOCOL ?= X0_MEMSIZE
+ifeq (STATIC,(ARM64_BOOT_PROTOCOL))
+$(error MEMSIZE not set to a valid value for STATIC boot protocol)
+endif # ARM64_BOOT_PROTOCOL == STATIC
+else # MEMSIZE == 0 or 1
+ARM64_BOOT_PROTOCOL ?= STATIC
+endif
+
 GLOBAL_DEFINES += ARM64_BOOT_PROTOCOL_$(ARM64_BOOT_PROTOCOL)=1
-ARM64_BOOT_PROTOCOLS = X0_MEMSIZE X0_DTB
+ARM64_BOOT_PROTOCOLS = X0_MEMSIZE X0_DTB STATIC
 
 ifneq ($(filter-out $(ARM64_BOOT_PROTOCOLS),$(ARM64_BOOT_PROTOCOL)),)
 $(error unrecognized ARM64_BOOT_PROTOCOL, $(ARM64_BOOT_PROTOCOL), not in [$(ARM64_BOOT_PROTOCOLS)])

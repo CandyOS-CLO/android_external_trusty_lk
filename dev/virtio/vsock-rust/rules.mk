@@ -1,5 +1,6 @@
 LOCAL_DIR := $(GET_LOCAL_DIR)
 MODULE := $(LOCAL_DIR)
+MODULE_RUST_EDITION := 2021
 MODULE_CRATE_NAME := vsock
 MODULE_SRCS := \
 	$(LOCAL_DIR)/src/lib.rs \
@@ -8,6 +9,7 @@ MODULE_EXPORT_INCLUDES += \
 	$(LOCAL_DIR)/include
 
 MODULE_LIBRARY_DEPS := \
+	$(LKROOT)/lib/region_alloc \
 	trusty/kernel/lib/shared/peer_id/rust \
 	trusty/kernel/lib/rand/rust \
 	trusty/kernel/lib/trusty/rust \
@@ -26,6 +28,14 @@ MODULE_LIBRARY_DEPS := \
 
 # `trusty-std` is for its `#[global_allocator]`.
 
+# see ./README.md for reconfiguring inbound/outbound vsock-bridge ports.
+VSOCK_BRIDGE_INBOUND_PORTS_SRC ?= $(LOCAL_DIR)/src/default_inbound_ports.rs
+MODULE_RUST_ENV += INBOUND_PORTS_SRC=$(VSOCK_BRIDGE_INBOUND_PORTS_SRC)
+undefine VSOCK_BRIDGE_INBOUND_PORTS_SRC
+
+VSOCK_BRIDGE_OUTBOUND_PORTS_SRC ?= $(LOCAL_DIR)/src/default_outbound_ports.rs
+MODULE_RUST_ENV += OUTBOUND_PORTS_SRC=$(VSOCK_BRIDGE_OUTBOUND_PORTS_SRC)
+undefine VSOCK_BRIDGE_OUTBOUND_PORTS_SRC
 
 VSOCK_WITH_VIRTIO_MSG_DEVICE ?= false
 VSOCK_WITH_VIRTIO_MSG_DRIVER ?= false
@@ -144,7 +154,6 @@ MODULE_RUSTFLAGS += \
 	--cfg 'feature="device_tree"' \
 
 MODULE_LIBRARY_DEPS += \
-	$(LKROOT)/lib/region_alloc \
 	packages/modules/Virtualization/libs/libfdt \
 	trusty/kernel/lib/dtb_service/rust \
 
@@ -192,6 +201,17 @@ ifeq (true,$(call TOBOOL,$(TRUSTY_VM_INCLUDE_RKP_TA)))
 MODULE_RUSTFLAGS += \
 	--cfg 'feature="vm_attestation_service"' \
 
+endif
+
+ifeq (true,$(call TOBOOL,$(TRUSTY_VM_INCLUDE_HAT_SEED_PROVISIONING)))
+MODULE_RUSTFLAGS += \
+	--cfg 'feature="hat_seed_provisioning"' \
+
+endif
+
+VSOCK_VIRTIO_MSG_REQUIRES_LEGACY_LAYOUT ?= true
+ifeq (true,$(call TOBOOL,$(VSOCK_VIRTIO_MSG_REQUIRES_LEGACY_LAYOUT)))
+MODULE_RUSTFLAGS += --cfg 'feature="virtio_legacy_layout"'
 endif
 
 MODULE_RUST_USE_CLIPPY := true

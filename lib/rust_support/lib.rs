@@ -33,7 +33,7 @@
 // raw_ref_op is stable as of Rust 1.82
 #![cfg_attr(not(version("1.82")), feature(raw_ref_op))]
 #![feature(box_as_ptr)]
-#![feature(cfi_encoding, extern_types)]
+#![feature(cfi_encoding)]
 
 use core::fmt::Write;
 use core::panic::PanicInfo;
@@ -86,7 +86,18 @@ pub const INFINITE_TIME: u32 = u32::MAX;
 #[panic_handler]
 fn handle_panic(info: &PanicInfo) -> ! {
     let mut writer = log::TrustyKernelWriter;
-    write!(writer, "Rust in Trusty kernel: {}", info.message()).ok();
+    if let Some(loc) = info.location() {
+        writeln!(
+            writer,
+            "Rust in Trusty kernel panicked at '{}:{}': {}",
+            loc.file(),
+            loc.line(),
+            info.message()
+        )
+        .ok();
+    } else {
+        writeln!(writer, "Rust in Trusty kernel panicked: {}", info.message()).ok();
+    }
     // SAFETY: Calling _panic with null is safe
     unsafe { sys::_panic(core::ptr::null()) }
 }

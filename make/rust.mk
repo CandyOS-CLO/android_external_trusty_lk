@@ -83,7 +83,7 @@ MODULE_RUSTFLAGS += -C metadata=$(MODULE_RUST_STEM)
 
 # Default Rust edition unless otherwise specified
 ifeq ($(MODULE_RUST_EDITION),)
-MODULE_RUST_EDITION := 2021
+MODULE_RUST_EDITION := 2024
 endif
 
 # Details of Edition 2024 don't change from current compiler until release
@@ -173,6 +173,8 @@ $(MODULE_RSOBJS) $(MODULE_RUSTDOC_OBJECT): GLOBAL_RUSTFLAGS := $(GLOBAL_SHARED_R
 $(MODULE_RSOBJS): $(ARCH_$(ARCH)_RUST_TARGET)
 else
 $(MODULE_RSOBJS) $(MODULE_RUSTDOC_OBJECT): GLOBAL_RUSTFLAGS := $(GLOBAL_SHARED_RUSTFLAGS) $(GLOBAL_USER_RUSTFLAGS)
+# trigger rebuild if the custom user target changes
+$(MODULE_RSOBJS): $(ARCH_$(ARCH)_RUST_USER_TARGET)
 endif
 endif
 
